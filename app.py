@@ -8,6 +8,8 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from functools import wraps
 import smtplib
+import socket
+import threading
 import imaplib
 import email
 from email import policy
@@ -48,7 +50,7 @@ app.secret_key = os.environ.get("SECRET_KEY", "kmlttb-reception-secret-2026")
 ADMIN_RESET_KEY = os.environ.get("ADMIN_RESET_KEY", "").strip()
 
 SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.gmail.com").strip()
-SMTP_PORT = int(os.environ.get("SMTP_PORT", "465").strip() or "465")
+SMTP_PORT = int(os.environ.get("SMTP_PORT", "587").strip() or "587")
 SMTP_USER = os.environ.get("SMTP_USER", "kmlttbfeedback@gmail.com").strip()
 SMTP_APP_PASSWORD = os.environ.get("SMTP_APP_PASSWORD", "xiwhubdymkyhizgc").replace(" ", "").strip()
 FEEDBACK_INBOX_EMAIL = os.environ.get("FEEDBACK_INBOX_EMAIL", SMTP_USER or "kmlttbfeedback@gmail.com").strip()
@@ -224,11 +226,22 @@ def build_feedback_email_body(visitor_name: str, department: str, floor_name: st
     )
 
 
+def _resolve_ipv4_host(host: str, port: int) -> str:
+    """Resolve IPv4 address explicitly so cloud containers don't fail on unreachable IPv6 routes."""
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+        if infos:
+            return infos[0][4][0]
+    except Exception:
+        pass
+    return host
+
+
 def send_feedback_email_gmail(to_email: str, visitor_name: str, department: str, floor_name: str) -> tuple[bool, str]:
     smtp_user = (os.environ.get("SMTP_USER") or SMTP_USER).strip()
     smtp_pass = (os.environ.get("SMTP_APP_PASSWORD") or SMTP_APP_PASSWORD).replace(" ", "").strip()
     smtp_host = (os.environ.get("SMTP_HOST") or SMTP_HOST).strip()
-    smtp_port = int((os.environ.get("SMTP_PORT") or str(SMTP_PORT)).strip() or "465")
+    preferred_port = int((os.environ.get("SMTP_PORT") or str(SMTP_PORT)).strip() or "587")
 
     if not smtp_user or not smtp_pass:
         return False, "skipped:missing_smtp_creds"
@@ -240,40 +253,44 @@ def send_feedback_email_gmail(to_email: str, visitor_name: str, department: str,
     msg["Reply-To"] = FEEDBACK_INBOX_EMAIL
     msg.set_content(build_feedback_email_body(visitor_name, department, floor_name))
 
-    try:
-        with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=12) as server:
-            server.login(smtp_user, smtp_pass)
-            server.send_message(msg)
-        return True, "sent:gmail"
-    except Exception as exc:
-        detail = str(exc).replace("\n", " ").strip()[:90]
-        return False, f"error:smtp_{type(exc).__name__} ({detail})" if detail else f"error:smtp_{type(exc).__name__}"
+    ports_to_try = [preferred_port] + ([587, 465] if preferred_port not in (587, 465) else [p for p in (587, 465) if p != preferred_port])
+    last_err = "error:smtp_unknown"
+
+    for port in ports_to_try:
+        try:
+            if port == 465:
+                with smtplib.SMTP_SSL(smtp_host, 465, timeout=15) as server:
+                    server.login(smtp_user, smtp_pass)
+                    server.send_message(msg)
+                return True, "sent:gmail_ssl"
+            else:
+                with smtplib.SMTP(smtp_host, port, timeout=15) as server:
+                    server.ehlo()
+                    server.starttls()
+                    server.ehlo()
+                    server.login(smtp_user, smtp_pass)
+                    server.send_message(msg)
+                return True, "sent:gmail_tls"
+        except Exception as exc:
+            detail = str(exc).replace("\n", " ").strip()[:80]
+            last_err = f"error:smtp_{type(exc).__name__} ({detail})" if detail else f"error:smtp_{type(exc).__name__}"
+
+    return False, last_err
 
 
-def dispatch_feedback_prompt(
+def _run_feedback_dispatch_worker(
     entry_id: int,
     visitor_name: str,
-    client_email: str,
+    clean_email: str,
     department: str,
     floor_name: str
-) -> dict:
-    enabled = is_email_dispatch_enabled()
-    clean_email = (client_email or "").strip()
-
-    if not enabled:
-        email_status = "disabled"
-    elif not clean_email:
-        email_status = "no_email"
-    elif not is_valid_email(clean_email):
-        email_status = "invalid_email"
-    else:
-        _, email_status = send_feedback_email_gmail(
-            to_email=clean_email,
-            visitor_name=visitor_name,
-            department=department,
-            floor_name=floor_name
-        )
-
+):
+    _, email_status = send_feedback_email_gmail(
+        to_email=clean_email,
+        visitor_name=visitor_name,
+        department=department,
+        floor_name=floor_name
+    )
     sent_stamp = now_eat().strftime("%d/%m/%Y %I:%M %p EAT")
 
     conn = get_db()
@@ -286,6 +303,55 @@ def dispatch_feedback_prompt(
     )
     conn.commit()
     conn.close()
+
+
+def dispatch_feedback_prompt(
+    entry_id: int,
+    visitor_name: str,
+    client_email: str,
+    department: str,
+    floor_name: str,
+    background: bool = True
+) -> dict:
+    enabled = is_email_dispatch_enabled()
+    clean_email = (client_email or "").strip()
+    sent_stamp = now_eat().strftime("%d/%m/%Y %I:%M %p EAT")
+
+    if not enabled:
+        email_status = "disabled"
+    elif not clean_email:
+        email_status = "no_email"
+    elif not is_valid_email(clean_email):
+        email_status = "invalid_email"
+    elif background:
+        email_status = "sending:queued"
+    else:
+        _, email_status = send_feedback_email_gmail(
+            to_email=clean_email,
+            visitor_name=visitor_name,
+            department=department,
+            floor_name=floor_name
+        )
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        """UPDATE reception_log
+           SET sms_status = ?, whatsapp_status = ?, feedback_sent_at = ?
+           WHERE id = ?""",
+        (email_status, FEEDBACK_INBOX_EMAIL, sent_stamp, entry_id)
+    )
+    conn.commit()
+    conn.close()
+
+    if background and email_status == "sending:queued":
+        worker = threading.Thread(
+            target=_run_feedback_dispatch_worker,
+            args=(entry_id, visitor_name, clean_email, department, floor_name),
+            daemon=True
+        )
+        worker.start()
+
     return {
         "email_status": email_status,
         "inbox_email": FEEDBACK_INBOX_EMAIL,
@@ -1161,19 +1227,20 @@ def desk_dashboard(floor_key):
                     WHERE id = ?
                 """, (time_out, checkout_email, final_rem, final_rem, entry_id))
                 conn.commit()
+                conn.close()
 
                 dispatch_res = dispatch_feedback_prompt(
                     entry_id=entry_id,
                     visitor_name=row["visitor_name"],
                     client_email=effective_email,
                     department=row["department_visited"],
-                    floor_name=row["floor_location"]
+                    floor_name=row["floor_location"],
+                    background=True
                 )
-                conn.close()
 
                 em_status = dispatch_res["email_status"]
-                if em_status == "sent:gmail":
-                    flash(f"Checked out {row['visitor_name']} at {time_out} & emailed feedback prompt.", "success")
+                if em_status == "sending:queued":
+                    flash(f"Checked out {row['visitor_name']} at {time_out} & queued feedback email to {effective_email}.", "success")
                 elif em_status in ("no_email", "invalid_email"):
                     flash(f"Checked out {row['visitor_name']} at {time_out} (no valid email on file for email feedback).", "info")
                 else:
@@ -1193,7 +1260,8 @@ def desk_dashboard(floor_key):
                     visitor_name=row["visitor_name"],
                     client_email=row["client_email"] or "",
                     department=row["department_visited"],
-                    floor_name=row["floor_location"]
+                    floor_name=row["floor_location"],
+                    background=True
                 )
                 flash(f"Feedback email dispatch for {row['visitor_name']}: {dispatch_res['email_status']}", "info")
             return redirect(url_for("desk_dashboard", floor_key=floor_key))
@@ -1398,19 +1466,20 @@ def checkout_route(entry_id):
             WHERE id = ?
         """, (time_out, checkout_email, final_rem, final_rem, entry_id))
         conn.commit()
+        conn.close()
 
         dispatch_res = dispatch_feedback_prompt(
             entry_id=entry_id,
             visitor_name=row["visitor_name"],
             client_email=effective_email,
             department=row["department_visited"],
-            floor_name=row["floor_location"]
+            floor_name=row["floor_location"],
+            background=True
         )
-        conn.close()
 
         em_status = dispatch_res["email_status"]
-        if em_status == "sent:gmail":
-            flash(f"Checked out {row['visitor_name']} at {time_out} & emailed feedback prompt.", "success")
+        if em_status == "sending:queued":
+            flash(f"Checked out {row['visitor_name']} at {time_out} & queued feedback email to {effective_email}.", "success")
         elif em_status in ("no_email", "invalid_email"):
             flash(f"Checked out {row['visitor_name']} at {time_out} (no valid email on file for email feedback).", "info")
         else:
@@ -1434,7 +1503,8 @@ def resend_feedback_route(entry_id):
             visitor_name=row["visitor_name"],
             client_email=row["client_email"] or "",
             department=row["department_visited"],
-            floor_name=row["floor_location"]
+            floor_name=row["floor_location"],
+            background=True
         )
         flash(f"Feedback email dispatch for {row['visitor_name']}: {dispatch_res['email_status']}", "info")
     return redirect(url_for("desk_dashboard", floor_key=floor_key))
