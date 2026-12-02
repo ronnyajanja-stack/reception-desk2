@@ -3,3 +3,4 @@ openpyxl>=3.1.0
 pandas>=2.0.0
 WeasyPrint>=60.0
 gunicorn
+requests>=2.31.0
