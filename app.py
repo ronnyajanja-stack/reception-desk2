@@ -72,6 +72,8 @@ EAT = ZoneInfo("Africa/Nairobi")
 SLA_MINUTES = 30
 DB_NAME = os.path.join(BASE_DIR, "reception.db")
 
+EXECUTIVE_ROLES = ("registrar", "chairlady", "planning")
+
 ROLES = {
     "reception_3rd": {
         "label": "3rd Floor Reception Desk",
@@ -112,6 +114,16 @@ ROLES = {
         "default_user": "chairlady",
         "pin": os.environ.get("PIN_CHAIRLADY", "2222"),
         "icon": "bi-shield-check"
+    },
+    "planning": {
+        "label": "Planning Committee Executive Command",
+        "short_label": "Planning Committee",
+        "floor": "Executive",
+        "type": "executive",
+        "db_role": "planning",
+        "default_user": "planning",
+        "pin": os.environ.get("PIN_PLANNING", "5555"),
+        "icon": "bi-kanban-fill"
     }
 }
 
@@ -145,7 +157,8 @@ DEPARTMENTS = [
     "Legal & Compliance",
     "Public Relations / Customer Care",
     "Registrar's Office",
-    "Chairlady's Office"
+    "Chairlady's Office",
+    "Planning Committee"
 ]
 
 
@@ -563,7 +576,11 @@ def build_fallback_pdf(
     if is_executive and analytics.get("suggestions"):
         lines.append("CLIENT RECOMMENDATIONS & RATINGS:")
         for s in analytics["suggestions"][:15]:
-            lines.append(f"- {s['date_logged']} | {s['visitor_name']} ({s['department_visited']}) | {s['satisfaction_rating']} | {s['client_suggestion'][:60]}")
+            served_by = s.get("staff_visited") or s.get("receptionist_name") or "Not specified"
+            lines.append(
+                f"- {s['date_logged']} | {s['visitor_name']} ({s['department_visited']} - Served by: {served_by}) | "
+                f"{s['satisfaction_rating']} | {s['client_suggestion'][:50]}"
+            )
         lines.append("--------------------------------------------------------------------------------")
 
     lines.append("VISITOR TURNAROUND LOG:")
@@ -618,6 +635,29 @@ def get_db():
     return conn
 
 
+def _ensure_users_role_constraint(cur):
+    row = cur.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='users'"
+    ).fetchone()
+    if not row or not row["sql"] or "'planning'" in row["sql"]:
+        return
+    cur.executescript("""
+        ALTER TABLE users RENAME TO users_old;
+        CREATE TABLE users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL CHECK (
+                role IN ('registrar', 'chairlady', 'planning', 'receptionist_3rd', 'receptionist_4th')
+            ),
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO users (id, username, password_hash, role, updated_at)
+        SELECT id, username, password_hash, role, updated_at FROM users_old;
+        DROP TABLE users_old;
+    """)
+
+
 def init_db():
     conn = get_db()
     cur = conn.cursor()
@@ -628,11 +668,12 @@ def init_db():
             username TEXT UNIQUE NOT NULL,
             password_hash TEXT NOT NULL,
             role TEXT NOT NULL CHECK (
-                role IN ('registrar', 'chairlady', 'receptionist_3rd', 'receptionist_4th')
+                role IN ('registrar', 'chairlady', 'planning', 'receptionist_3rd', 'receptionist_4th')
             ),
             updated_at TEXT NOT NULL
         )
     """)
+    _ensure_users_role_constraint(cur)
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS reception_log (
@@ -749,14 +790,12 @@ def init_db():
             (iso_val, token_val, r["id"])
         )
 
-    user_count = cur.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-    if user_count == 0:
-        ts = now_eat().isoformat()
-        for role_key, info in ROLES.items():
-            cur.execute(
-                "INSERT OR IGNORE INTO users (username, password_hash, role, updated_at) VALUES (?, ?, ?, ?)",
-                (info["default_user"], hash_secret(info["pin"]), info["db_role"], ts)
-            )
+    ts = now_eat().isoformat()
+    for role_key, info in ROLES.items():
+        cur.execute(
+            "INSERT OR IGNORE INTO users (username, password_hash, role, updated_at) VALUES (?, ?, ?, ?)",
+            (info["default_user"], hash_secret(info["pin"]), info["db_role"], ts)
+        )
 
     conn.commit()
     conn.close()
@@ -1002,7 +1041,7 @@ def visitor_lookup():
 
 
 @app.route("/api/feedback/<int:entry_id>/review", methods=["POST"])
-@login_required(["registrar", "chairlady"])
+@login_required(list(EXECUTIVE_ROLES))
 def toggle_feedback_review(entry_id):
     reviewed_at = now_eat().strftime("%d/%m/%Y %I:%M %p EAT")
     conn = get_db()
@@ -1027,7 +1066,7 @@ def toggle_feedback_review(entry_id):
 
 
 @app.route("/api/email-inbox/<int:inbox_id>/review", methods=["POST"])
-@login_required(["registrar", "chairlady"])
+@login_required(list(EXECUTIVE_ROLES))
 def toggle_email_inbox_review(inbox_id):
     conn = get_db()
     cur = conn.cursor()
@@ -1044,7 +1083,7 @@ def toggle_email_inbox_review(inbox_id):
 
 
 @app.route("/api/executive-recommendations")
-@login_required(["registrar", "chairlady"])
+@login_required(list(EXECUTIVE_ROLES))
 def api_executive_recommendations():
     sync_gmail_feedback_imap(max_messages=15)
     period = request.args.get("period", "today")
@@ -1610,11 +1649,14 @@ def fetch_executive_analytics(start_iso: str, end_iso: str, floor_filter: str = 
         if rating in rating_breakdown:
             rating_breakdown[rating] += 1
 
+        served_by_officer = (r["staff_visited"] or "").strip() or (r["receptionist_name"] or "").strip() or "Not specified"
+
         rec = dict(r)
         rec["time_served_min"] = mins
         rec["turnaround_deviation"] = dev
         rec["turnaround_label"] = dev_label
         rec["is_overdue"] = is_overdue
+        rec["served_by"] = served_by_officer
         records.append(rec)
 
         sugg_text = (r["client_suggestion"] or "").strip()
@@ -1629,6 +1671,8 @@ def fetch_executive_analytics(start_iso: str, end_iso: str, floor_filter: str = 
                 "phone_no": r["phone_no"],
                 "client_email": r["client_email"] or "",
                 "department_visited": dept,
+                "staff_visited": (r["staff_visited"] or "").strip(),
+                "served_by": served_by_officer,
                 "receptionist_name": r["receptionist_name"] or "",
                 "time_in": r["time_in"] or "",
                 "time_out": r["time_out"] or "Active",
@@ -1689,9 +1733,9 @@ def fetch_executive_analytics(start_iso: str, end_iso: str, floor_filter: str = 
 
 
 @app.route("/executive/<exec_role>")
-@login_required(["registrar", "chairlady"])
+@login_required(list(EXECUTIVE_ROLES))
 def executive_dashboard(exec_role):
-    if exec_role not in ("registrar", "chairlady"):
+    if exec_role not in EXECUTIVE_ROLES:
         return redirect(url_for("dashboard_router"))
 
     if session.get("role") != exec_role:
@@ -1728,7 +1772,7 @@ def executive_dashboard(exec_role):
 @login_required()
 def export_excel():
     role = session.get("role")
-    is_executive = role in ("registrar", "chairlady")
+    is_executive = role in EXECUTIVE_ROLES
 
     period = request.args.get("period", "today").strip()
     start_date = request.args.get("start_date", "").strip()
@@ -1775,7 +1819,7 @@ def export_excel():
                 "ID / Passport": r["national_id"] or "",
                 "Category": r["visitor_category"],
                 "Department": r["department_visited"],
-                "Officer Visited": r["staff_visited"] or "",
+                "Served By": r["served_by"],
                 "Purpose": r["purpose"],
                 "File / Doc No": r["file_or_doc_no"] or "",
                 "Officer Remarks": r["serving_officer_remarks"] or "",
@@ -1810,6 +1854,7 @@ def export_excel():
                     "Client Name": s["visitor_name"],
                     "Email / Phone": s["client_email"] or s["phone_no"],
                     "Department": s["department_visited"],
+                    "Served By": s["served_by"],
                     "Rating": s["satisfaction_rating"],
                     "Feedback": s["client_suggestion"],
                     "Reviewed": "Yes" if s["feedback_reviewed"] else "Pending"
@@ -1822,6 +1867,7 @@ def export_excel():
                     "Client Name": em["sender_name"] or em["sender_email"],
                     "Email / Phone": em["sender_email"],
                     "Department": "Direct Inbox",
+                    "Served By": "Not specified",
                     "Rating": "Email",
                     "Feedback": f"{em['subject']}: {em['body_text']}",
                     "Reviewed": "Yes" if em["reviewed"] else "Pending"
@@ -1843,7 +1889,7 @@ def export_excel():
 @login_required()
 def export_pdf():
     role = session.get("role")
-    is_executive = role in ("registrar", "chairlady")
+    is_executive = role in EXECUTIVE_ROLES
 
     period = request.args.get("period", "today").strip()
     start_date = request.args.get("start_date", "").strip()
